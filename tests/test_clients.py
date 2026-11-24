@@ -49,3 +49,18 @@ def test_massive_walks_back_past_empty_days_and_skips_today_during_market_hours(
     day, closes = m.previous_closes(datetime(2026, 10, 26, 11, 0, tzinfo=EASTERN))
     assert seen == ["2026-10-25", "2026-10-24", "2026-10-23"]
     assert (day.isoformat(), closes) == ("2026-10-23", {"AAPL": 230.0})
+
+
+def test_massive_keeps_only_the_last_few_days_in_memory():
+    from datetime import date, timedelta
+
+    from ticker_lookup.massive import KEEP_DAYS
+
+    def handler(request):
+        return httpx.Response(200, json={"resultsCount": 1, "results": [{"T": "AAPL", "c": 1.0}]})
+
+    m = Massive("k", client=httpx.Client(base_url="https://x", transport=httpx.MockTransport(handler)))
+    start = date(2026, 1, 1)
+    for i in range(30):
+        m.grouped(start + timedelta(days=i))
+    assert sorted(m._by_day) == [start + timedelta(days=i) for i in range(30 - KEEP_DAYS, 30)]

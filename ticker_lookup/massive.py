@@ -13,6 +13,10 @@ import httpx
 
 BASE = "https://api.massive.com"
 EASTERN = ZoneInfo("America/New_York")
+# A day of closes is ~1.3 MB; only the latest session is ever asked for, so a
+# few days covers the turn of a session without growing for as long as the
+# process lives.
+KEEP_DAYS = 3
 
 
 def last_session_candidates(now: datetime) -> list[date]:
@@ -51,6 +55,8 @@ class Massive:
             if not closes:
                 return closes
             self._by_day[day] = closes
+            while len(self._by_day) > KEEP_DAYS:
+                del self._by_day[min(self._by_day)]
         return self._by_day[day]
 
     def previous_closes(self, now: datetime | None = None) -> tuple[date, dict[str, float]]:

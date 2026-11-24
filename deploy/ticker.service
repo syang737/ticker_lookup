@@ -16,6 +16,12 @@ ExecStart=/home/ubuntu/ticker_lookup/.venv/bin/uvicorn ticker_lookup.app:create_
 Restart=always
 RestartSec=5
 
+# Shares a small instance with other apps: past this, the kernel kills this
+# service (and systemd restarts it) instead of the whole machine running out.
+# Measured: the largest upload allowed, 100,000 rows x 10 columns, peaks at ~160 MB.
+MemoryHigh=300M
+MemoryMax=400M
+
 # The service only needs its own directory (the OpenFIGI cache) and outbound HTTPS.
 NoNewPrivileges=true
 PrivateTmp=true
