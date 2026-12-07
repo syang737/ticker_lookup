@@ -162,3 +162,65 @@ def test_falling_back_to_the_symbol_says_why(figi, massive):
     assert rows[0]["lookup_status"] == (
         "ok, by Symbol (CUSIP: Excel scientific notation, re-export as text; ISIN: bad ISIN check digit)")
     assert summary.repairs["by Symbol"] == 1
+
+
+# -- finding the header, or noticing there is none ---------------------------
+
+
+def raw(figi, massive, text: str):
+    table, summary = enrich(text.encode(), figi, massive)
+    return [dict(zip(table.header, r)) for r in table.rows], summary
+
+
+def test_no_header_row_keeps_the_first_row_as_data(figi, massive):
+    rows, summary = raw(figi, massive, "037833100,100\n084670702,5\n")
+    assert [r["Column A"] for r in rows] == ["037833100", "084670702"]
+    assert [r["lookup_ticker"] for r in rows] == ["AAPL", "BRK.B"]
+    assert summary.rows == 2 and summary.columns == ["Column A"]
+    assert summary.notices == ["No header row found; columns are named Column A, B, ..."]
+
+
+def test_no_header_single_row(figi, massive):
+    rows, _ = raw(figi, massive, "US0378331005,100\n")
+    assert rows[0]["lookup_ticker"] == "AAPL"
+
+
+def test_tickers_alone_without_a_header(figi, massive):
+    rows, summary = raw(figi, massive, "Buy,NVDA,1\nSell,ZZZZ,2\n")
+    assert summary.columns == ["Column B"]
+    # Both rows kept: the first is data, not a header.
+    assert [(r["Column B"], r["close"]) for r in rows] == [("NVDA", 180.0), ("ZZZZ", None)]
+
+
+def test_title_rows_above_the_header_are_skipped(figi, massive):
+    rows, summary = raw(figi, massive, "WBNL orders June 2026\n\nSymbol,CUSIP,Qty\nAAPL,037833100,1\n")
+    assert summary.columns == ["CUSIP", "Symbol"]
+    assert summary.notices == ["Skipped 1 row above the header"]  # the blank line is dropped first
+    assert rows[0]["lookup_ticker"] == "AAPL"
+
+
+def test_a_data_row_mentioning_ticker_never_becomes_the_header(figi, massive):
+    rows, summary = raw(figi, massive, "Name,Code,Note\nApple,037833100,ticker change pending\n")
+    assert summary.columns == ["Code"] and len(rows) == 1
+
+
+def test_unrecognised_header_still_found_by_values(figi, massive):
+    rows, summary = raw(figi, massive, "Name,Code\nApple,037833100\n")
+    assert summary.columns == ["Code"] and summary.notices == []
+
+
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        (b"", "The file is empty."),
+        (b"Side,Qty\nBuy,1\n", "Could not tell which column holds the identifiers"),
+        (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(200), "old-format Excel file (.xls)"),
+        (b"abc\x00def\x00", "does not look like a CSV or .xlsx"),
+        # Neither UTF-8 nor Windows text (0x81, 0x8f, 0x9d are unmapped in cp1252).
+        (b"\x81\x8f\x9d binary", "does not look like a CSV or .xlsx"),
+        (b"CUSIP,Qty\n", "no rows below the header"),
+    ],
+)
+def test_unreadable_files_say_why(figi, massive, data, message):
+    with pytest.raises(InputError, match=message.replace("(", r"\(").replace(")", r"\)").replace(".", r"\.")):
+        enrich(data, figi, massive)

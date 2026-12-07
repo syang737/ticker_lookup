@@ -114,6 +114,7 @@
     </div>
     <table><tbody id="statuses"></tbody></table>
     <p class="repairs" id="repairs" hidden></p>
+    <p class="repairs" id="notices" hidden></p>
     <div class="actions">
       <a id="download">Download again</a>
       <button type="button" id="another">Process another file</button>
@@ -193,6 +194,8 @@
     $("meta").textContent = `Close of ${s.close_date} · identifiers from ${s.columns.map((c) => `“${c}”`).join(", then ")}`;
     $("repairs").textContent = s.repairs.map(([note, n]) => `${n.toLocaleString()} × ${note}`).join(" · ");
     $("repairs").hidden = !s.repairs.length;
+    $("notices").textContent = s.notices.join(" · ");
+    $("notices").hidden = !s.notices.length;
     const tbody = $("statuses");
     tbody.replaceChildren(...s.statuses.map(([status, n]) => {
       const tr = document.createElement("tr");

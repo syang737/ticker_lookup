@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -27,6 +28,8 @@ from .massive import Massive
 from .openfigi import OpenFigi
 
 load_dotenv()
+
+log = logging.getLogger("ticker_lookup")
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "tl_session"
@@ -121,16 +124,28 @@ def create_app(settings: Settings | None = None, figi=None, massive=None, cache=
         data = file.file.read(MAX_UPLOAD + 1)
         if len(data) > MAX_UPLOAD:
             return JSONResponse({"error": "File is over 20 MB."}, status_code=413)
+        write, media_type = FORMATS[format]
         try:
             table, summary = enrich(data, figi, massive, cache)
+            body = write(table)
         except InputError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
-        except httpx.HTTPError as e:
-            return JSONResponse({"error": f"Data provider error: {e}"}, status_code=502)
+        except (httpx.HTTPError, json.JSONDecodeError, RuntimeError) as e:
+            # OpenFIGI or Massive down, refusing, or answering with no session.
+            log.warning("data provider failed for %r: %s", file.filename, e)
+            return JSONResponse({"error": f"Market data provider error: {e}. Try again shortly."}, status_code=502)
+        except Exception:
+            # Never a bare 500 page: the traceback goes to the journal, and the
+            # user gets a message the page can show.
+            log.exception("unexpected error processing %r", file.filename)
+            return JSONResponse(
+                {"error": "Something went wrong reading this file. It has been logged; "
+                          "if it keeps happening, send the file to whoever runs this app."},
+                status_code=500,
+            )
 
         # The name goes into a header: keep it to characters that cannot break one.
         stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(file.filename or "").stem)[:80].strip("_") or "lookup"
-        write, media_type = FORMATS[format]
         name = f"{stem}_prices_{summary.close_date.isoformat()}.{format}"
         info = {
             "rows": summary.rows,
@@ -139,9 +154,10 @@ def create_app(settings: Settings | None = None, figi=None, massive=None, cache=
             "close_date": summary.close_date.isoformat(),
             "statuses": summary.statuses.most_common(),
             "repairs": summary.repairs.most_common(),
+            "notices": summary.notices,
         }
         return Response(
-            write(table),
+            body,
             media_type=media_type,
             headers={
                 "Content-Disposition": f'attachment; filename="{name}"',

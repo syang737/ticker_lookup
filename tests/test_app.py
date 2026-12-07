@@ -79,3 +79,37 @@ def test_excel_is_the_default_download(client):
 def test_unknown_format_is_refused(client):
     login(client)
     assert client.post("/api/enrich?format=pdf", files={"file": ("p.csv", CSV)}).status_code == 422
+
+
+def test_provider_failure_is_a_502_with_a_message(figi, tmp_path, monkeypatch):
+    class NoSession:
+        def previous_closes(self, now=None):
+            raise RuntimeError("Massive returned no trading session in the last 10 days")
+
+    monkeypatch.setenv("APP_PASSWORD", "hunter2")
+    c = TestClient(create_app(Settings(), figi=figi, massive=NoSession(), cache=FigiCache(tmp_path / "c.sqlite")))
+    login(c)
+    r = c.post("/api/enrich", files={"file": ("a.csv", CSV)})
+    assert r.status_code == 502
+    assert "no trading session" in r.json()["error"]
+
+
+def test_an_unexpected_error_is_logged_and_still_a_readable_message(client, monkeypatch, caplog):
+    import ticker_lookup.app as app_module
+
+    def boom(*a, **k):
+        raise KeyError("something nobody planned for")
+
+    monkeypatch.setattr(app_module, "enrich", boom)
+    login(client)
+    r = client.post("/api/enrich", files={"file": ("a.csv", CSV)})
+    assert r.status_code == 500
+    assert "Something went wrong reading this file" in r.json()["error"]
+    assert "unexpected error processing 'a.csv'" in caplog.text
+
+
+def test_summary_carries_the_no_header_notice(client):
+    login(client)
+    r = client.post("/api/enrich", files={"file": ("a.csv", b"037833100,100\n")})
+    assert json.loads(r.headers["x-lookup-summary"])["notices"] == [
+        "No header row found; columns are named Column A, B, ..."]

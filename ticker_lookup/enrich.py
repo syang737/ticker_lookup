@@ -31,8 +31,13 @@ from .identifiers import CUSIP, ISIN, TICKER, classify, cusip_valid
 from .massive import Massive
 from .openfigi import OpenFigi
 
-# Identifier columns by header, in the order a row's values are tried.
-ID_HEADERS = (("cusip",), ("isin",), ("ticker", "symbol"), ("identifier", "security id", "security"))
+# Words that name an identifier column in a header, in the order a row's
+# values are tried. Whole words, so "CUSIP - FIX" counts and a company called
+# Security National does not.
+ID_HEADER_WORDS = ({"cusip"}, {"isin"}, {"ticker", "symbol"}, {"identifier"})
+# A title or a blank line or two may sit above the header.
+HEADER_SCAN = 10
+OLE2 = b"\xd0\xcf\x11\xe0"
 OUT_COLUMNS = ["lookup_cusip", "lookup_ticker", "close", "close_date", "lookup_status", "lookup_name", "lookup_figi"]
 
 MAX_ROWS = 100_000
@@ -59,6 +64,8 @@ class Summary:
     statuses: Counter = field(default_factory=Counter)
     # Notes on identifiers that were looked up anyway: repairs and warnings.
     repairs: Counter = field(default_factory=Counter)
+    # About the file as a whole: no header row, rows skipped above it.
+    notices: list[str] = field(default_factory=list)
 
 
 def decode(data: bytes) -> str:
@@ -66,14 +73,26 @@ def decode(data: bytes) -> str:
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
+        pass
+    try:
         # Plain "CSV" from Windows Excel.
         return data.decode("cp1252")
+    except UnicodeDecodeError:
+        raise InputError("This does not look like a CSV or .xlsx file.") from None
 
 
 def read_rows(data: bytes) -> list[list[str]]:
     if data[:4] == b"PK\x03\x04":
         return _xlsx_rows(data)
-    return list(csv.reader(io.StringIO(decode(data))))
+    if data[:4] == OLE2:
+        raise InputError("This is an old-format Excel file (.xls). Save it as .xlsx or CSV and try again.")
+    text = decode(data)
+    if "\x00" in text:
+        raise InputError("This does not look like a CSV or .xlsx file.")
+    try:
+        return list(csv.reader(io.StringIO(text)))
+    except csv.Error as e:
+        raise InputError(f"Could not read the CSV ({e}).") from e
 
 
 def _xlsx_rows(data: bytes) -> list[list[str]]:
@@ -90,6 +109,8 @@ def _xlsx_rows(data: bytes) -> list[list[str]]:
             if len(rows) > MAX_ROWS + 1:
                 break
         return rows
+    except Exception as e:
+        raise InputError(f"Could not read the Excel file ({e.__class__.__name__}).") from e
     finally:
         wb.close()
 
@@ -111,20 +132,72 @@ def _text(v) -> str:
     return str(v)
 
 
-def detect_columns(header: list[str], rows: list[list[str]]) -> list[int]:
-    """Identifier columns, in the order to try them for each row."""
-    lowered = [h.strip().lower() for h in header]
-    cols: list[int] = []
-    for names in ID_HEADERS:
-        cols += [i for i, h in enumerate(lowered) if i not in cols and any(h.startswith(n) for n in names)]
-    if cols:
-        return cols
-    # No telling header: the column where most values look like identifiers.
+def _header_rank(cell: str) -> int | None:
+    """Where a header cell's column comes in the trying order, if it names one."""
+    words = set(re.findall(r"[a-z]+", cell.lower()))
+    for rank, names in enumerate(ID_HEADER_WORDS):
+        if words & names:
+            return rank
+    if {"security", "id"} <= words:
+        return len(ID_HEADER_WORDS) - 1
+    return None
+
+
+def _is_id(cell: str) -> bool:
+    return classify(cell)[1] in (CUSIP, ISIN)
+
+
+def _looks_like_ticker(cell: str) -> bool:
+    # Upper case as given, so Buy/Sell or a name column does not pass.
+    s = cell.strip()
+    return bool(s) and s == s.upper() and len(s) <= 6 and classify(s)[1] == TICKER
+
+
+def _content_column(rows: list[list[str]], width: int) -> tuple[int, bool]:
+    """(column, is_ticker) for the column whose values are identifiers."""
     sample = rows[:200]
-    scores = [sum(1 for r in sample if i < len(r) and classify(r[i])[1] not in (None, TICKER)) for i in range(len(header))]
-    if not scores or max(scores) == 0:
-        raise InputError("No column of CUSIPs or ISINs found. Name the column 'CUSIP', 'ISIN' or 'Ticker'.")
-    return [scores.index(max(scores))]
+    scores = [sum(1 for r in sample if _is_id(r[i])) for i in range(width)]
+    if max(scores, default=0) > 0:
+        return scores.index(max(scores)), False
+    # Tickers alone: a column of short upper-case symbols, nearly every value.
+    for i in range(width):
+        values = [r[i] for r in sample if r[i].strip()]
+        if values and sum(map(_looks_like_ticker, values)) >= 0.9 * len(values):
+            return i, True
+    raise InputError(
+        "Could not tell which column holds the identifiers. "
+        "Add a header row naming it 'CUSIP', 'ISIN' or 'Symbol'."
+    )
+
+
+def locate(rows: list[list[str]]) -> tuple[list[str], list[list[str]], list[int], list[str]]:
+    """(header, data rows, identifier columns in trying order, notices).
+
+    Rows must be padded to one width.
+    """
+    width = len(rows[0])
+    # A header naming the columns, possibly under a title: rows passed over on
+    # the way must look like titles (two cells at most, no identifiers), so a
+    # data row that happens to say "ticker" never becomes the header.
+    for i, row in enumerate(rows[:HEADER_SCAN]):
+        if any(_is_id(c) for c in row):
+            break
+        named = [c for c in range(width) if _header_rank(row[c]) is not None]
+        if named:
+            cols = sorted(named, key=lambda c: (_header_rank(row[c]), c))
+            notices = [f"Skipped {i} row{'s' if i > 1 else ''} above the header"] if i else []
+            return row, rows[i + 1 :], cols, notices
+        if sum(1 for c in row if c.strip()) > 2:
+            break
+
+    # No header names one: find the column by its values. If the first row
+    # holds an identifier there too, it is data -- the file has no header.
+    col, is_ticker = _content_column(rows[1:] or rows, width)
+    first = rows[0][col]
+    if _looks_like_ticker(first) if is_ticker else _is_id(first):
+        header = [f"Column {get_column_letter(c + 1)}" for c in range(width)]
+        return header, rows, [col], ["No header row found; columns are named Column A, B, ..."]
+    return rows[0], rows[1:], [col], []
 
 
 @dataclass
@@ -211,15 +284,16 @@ def enrich(
     cache: FigiCache | None = None,
 ) -> tuple[Table, Summary]:
     rows = [r for r in read_rows(data) if any(c.strip() for c in r)]
-    if len(rows) < 2:
-        raise InputError("The file needs a header row and at least one data row.")
+    if not rows:
+        raise InputError("The file is empty.")
     if len(rows) > MAX_ROWS + 1:
         raise InputError(f"The file has over {MAX_ROWS:,} rows; split it up.")
     width = max(len(r) for r in rows)
     # Pad ragged rows, so the appended columns line up under their headers.
     rows = [r + [""] * (width - len(r)) for r in rows]
-    header, body = rows[0], rows[1:]
-    cols = detect_columns(header, body)
+    header, body, cols, notices = locate(rows)
+    if not body:
+        raise InputError("There are no rows below the header.")
 
     ids = [identify(r, cols, header) for r in body]
     keys = list(dict.fromkeys((i.value, i.kind) for i in ids if i.kind))
@@ -235,7 +309,7 @@ def enrich(
     close_date, closes = massive.previous_closes()
 
     table = Table(header=header + OUT_COLUMNS, rows=[], id_cols=cols)
-    summary = Summary(rows=len(body), priced=0, columns=[header[c] for c in cols], close_date=close_date)
+    summary = Summary(rows=len(body), priced=0, columns=[header[c] for c in cols], close_date=close_date, notices=notices)
     for r, rid in zip(body, ids):
         if rid.kind is None:
             match, ticker, status = None, None, f"invalid: {'; '.join(rid.notes)}"
